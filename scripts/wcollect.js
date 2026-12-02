@@ -24,18 +24,35 @@
  *   WCollect.identify('user-123', { email: 'user@example.com' });
  *   WCollect.setConsent({ analytics: true, marketing: false });
  *
+ * Identifiant visiteur Matomo (sans cookie WCollect) : l'identifiant est le
+ * visitor id Matomo, lu dans `_pk_id.<siteId>.*`. Aucun envoi tant que ce
+ * cookie n'existe pas (attente max 20 s). Le client id GA (_ga) est ajouté
+ * dans user.properties.gaClientId s'il existe.
+ *   WCollect.init({ projectId: 'mon_site', idSource: 'matomo', matomoSiteId: '1' });
+ *
+ * Consentement
+ * ------------
+ * Par défaut, rien n'est envoyé sans consentement analytics.
+ * sendWhenDenied: true envoie aussi sans consentement analytics ; l'état réel
+ * du consentement part dans le payload (consent.analytics / consent.marketing).
+ * Sans consentement marketing, les click IDs (gclid, gbraid, wbraid, dclid,
+ * fbclid, msclkid, ttclid…) ne sont pas envoyés dans attribution.clickIds et
+ * sont retirés des URL de page, du referrer et de la query string. userId
+ * reste réservé au consentement analytics.
+ *   WCollect.init({ projectId: 'mon_site', sendWhenDenied: true });
+ *
  * L'hôte de collecte est figé : thx.woptimo.com (HTTPS). Un `endpoint`
  * optionnel n'est accepté que s'il pointe vers cet hôte.
  *
  * File d'attente avant chargement :
  *   window.WCollect = window.WCollect || function () { (WCollect.q = WCollect.q || []).push(arguments); };
  *
- * @version 1.1.0
+ * @version 1.4.0
  */
 (function (window, document) {
     'use strict';
 
-    var SDK_VERSION = '1.1.0';
+    var SDK_VERSION = '1.4.0';
     var COLLECT_URL = 'https://thx.woptimo.com/wcollect';
     var ALLOWED_HOST = 'thx.woptimo.com';
     var DEFAULT_PATH = '/wcollect';
@@ -46,6 +63,8 @@
     var BATCH_MAX_EVENTS = 10;
     var BATCH_MAX_BYTES = 60000;
     var FLUSH_MS = 2000;
+    var MATOMO_POLL_MS = 250;
+    var MATOMO_WAIT_MS = 20000;
     var TEXT_PLAIN = 'text/plain;charset=UTF-8';
     var SENSITIVE_QS = {
         password: 1, passwd: 1, pwd: 1, email: 1, mail: 1, token: 1,
@@ -54,10 +73,20 @@
         jwt: 1, otp: 1, pin: 1, card: 1, cvv: 1, cvc: 1, iban: 1,
         phone: 1, tel: 1, secret: 1, code: 1
     };
+    // Ad click IDs / tracking identifiers: sent only with marketing consent.
     var CLICK_ID_KEYS = [
-        'gclid', 'dclid', 'wbraid', 'gbraid', 'fbclid', 'msclkid',
-        'ttclid', 'li_fat_id', 'twclid', 'ScCid'
+        'gclid', 'gclsrc', 'dclid', 'wbraid', 'gbraid', 'srsltid',
+        'fbclid', 'igshid', 'msclkid', 'ttclid', 'li_fat_id', 'twclid', 'ScCid',
+        'epik', 'rdt_cid', 'yclid', 'ymclid', 'mc_eid', 'mkt_tok', '_hsenc', '_hsmi',
+        'irclickid', 'obclid', 'qclid', 'ef_id'
     ];
+    var CLICK_ID_QS = {};
+    (function () {
+        var k;
+        for (k = 0; k < CLICK_ID_KEYS.length; k++) {
+            CLICK_ID_QS[CLICK_ID_KEYS[k].toLowerCase()] = 1;
+        }
+    })();
 
     var nav = window.navigator || {};
     var loc = window.location;
@@ -75,6 +104,12 @@
         sending: false,
         anonymousId: '',
         deviceId: '',
+        idSource: 'cookie',
+        matomoSiteId: '',
+        idReady: false,
+        matomoTimer: null,
+        matomoWaitStarted: 0,
+        matomoHooked: false,
         userId: null,
         userProperties: {},
         userData: {},
@@ -132,7 +167,7 @@
                 }
             }
         } catch (e) { /* ignore */ }
-        if (flag) {
+        if (flag && state.idSource !== 'matomo') {
             writeCookie(COOKIE_AID, 'optout', AID_MAX_AGE_SEC);
         }
     }
@@ -192,6 +227,120 @@
             hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
     }
 
+    function readMatomoVisitorId() {
+        var prefix = state.matomoSiteId
+            ? ('_pk_id.' + state.matomoSiteId + '.')
+            : '_pk_id.';
+        var jar = document.cookie ? String(document.cookie).split(';') : [];
+        var i;
+        var part;
+        var eq;
+        var name;
+        var value;
+        var id;
+        for (i = 0; i < jar.length; i++) {
+            part = jar[i].replace(/^\s+|\s+$/g, '');
+            eq = part.indexOf('=');
+            if (eq < 1) {
+                continue;
+            }
+            name = part.slice(0, eq);
+            if (name.indexOf(prefix) !== 0) {
+                continue;
+            }
+            try {
+                value = decodeURIComponent(part.slice(eq + 1));
+            } catch (e) {
+                value = part.slice(eq + 1);
+            }
+            id = (value.split('.')[0] || '').replace(/^\s+|\s+$/g, '');
+            if (/^[a-f0-9]{16}$/i.test(id)) {
+                return id;
+            }
+        }
+        return '';
+    }
+
+    function readGaClientId() {
+        var raw = readCookie('_ga');
+        if (!raw) {
+            return '';
+        }
+        var parts = raw.split('.');
+        if (parts.length < 4) {
+            return '';
+        }
+        var clientA = parts[parts.length - 2];
+        var clientB = parts[parts.length - 1];
+        if (!clientA || !clientB) {
+            return '';
+        }
+        return clientA + '.' + clientB;
+    }
+
+    function stopMatomoWait() {
+        if (state.matomoTimer) {
+            window.clearInterval(state.matomoTimer);
+            state.matomoTimer = null;
+        }
+    }
+
+    function ensureMatomoId() {
+        if (state.idSource !== 'matomo') {
+            return true;
+        }
+        if (state.idReady && state.anonymousId) {
+            return true;
+        }
+        var id = readMatomoVisitorId();
+        if (!id) {
+            return false;
+        }
+        state.anonymousId = id;
+        state.deviceId = id;
+        state.idReady = true;
+        log('matomo id', id);
+        return true;
+    }
+
+    function hookMatomoReady() {
+        if (state.matomoHooked) {
+            return;
+        }
+        state.matomoHooked = true;
+        try {
+            var paq = window._paq = window._paq || [];
+            paq.push([function () {
+                if (ensureMatomoId()) {
+                    stopMatomoWait();
+                    flush();
+                }
+            }]);
+        } catch (e) {
+            log('matomo hook failed', e);
+        }
+    }
+
+    function armMatomoWait() {
+        hookMatomoReady();
+        if (state.matomoTimer) {
+            return;
+        }
+        state.matomoWaitStarted = Date.now();
+        state.matomoTimer = window.setInterval(function () {
+            if (ensureMatomoId()) {
+                stopMatomoWait();
+                flush();
+                return;
+            }
+            if (Date.now() - state.matomoWaitStarted > MATOMO_WAIT_MS) {
+                stopMatomoWait();
+                log('matomo id missing, send cancelled', state.queue.length);
+                state.queue = [];
+            }
+        }, MATOMO_POLL_MS);
+    }
+
     function getOrCreateAnonymousId() {
         var existing = readCookie(COOKIE_AID);
         if (existing && existing !== 'optout' && existing.length >= 8) {
@@ -241,6 +390,10 @@
             var kv = pairs[i].split('=');
             var key = decodeURIComponent((kv[0] || '').replace(/\+/g, ' ')).toLowerCase();
             if (SENSITIVE_QS[key]) {
+                continue;
+            }
+            // Click IDs only with marketing consent
+            if (CLICK_ID_QS[key] && !(state.consent && state.consent.marketing === true)) {
                 continue;
             }
             kept.push(pairs[i]);
@@ -570,11 +723,15 @@
             device.hardwareConcurrency = c.hardwareConcurrency;
         }
 
+        var sdk = {
+            version: SDK_VERSION,
+            name: 'wcollect'
+        };
+        if (state.idSource === 'matomo') {
+            sdk.idSource = 'matomo';
+        }
         var ctx = {
-            sdk: {
-                version: SDK_VERSION,
-                name: 'wcollect'
-            },
+            sdk: sdk,
             device: device
         };
         if (c.network && (c.network.effectiveType || c.network.downlink || c.network.rtt)) {
@@ -593,6 +750,22 @@
         }
         if (state.userProperties && hasKeys(state.userProperties)) {
             user.properties = state.userProperties;
+        }
+        if (state.idSource === 'matomo') {
+            var gaId = readGaClientId();
+            if (gaId) {
+                var props = {};
+                var propKey;
+                if (user.properties) {
+                    for (propKey in user.properties) {
+                        if (Object.prototype.hasOwnProperty.call(user.properties, propKey)) {
+                            props[propKey] = user.properties[propKey];
+                        }
+                    }
+                }
+                props.gaClientId = gaId;
+                user.properties = props;
+            }
         }
         if (state.userData && hasKeys(state.userData)) {
             user.userData = state.userData;
@@ -653,9 +826,8 @@
             var ev = events[i];
             var props = ev.properties || {};
             var attribution;
-            if (!props.url) {
-                props.url = page.url;
-            }
+            // URLs passed by event tags are sanitized too (sensitive keys, click IDs)
+            props.url = props.url ? sanitizeUrl(props.url) : page.url;
             if (!props.path) {
                 props.path = page.path;
             }
@@ -665,8 +837,8 @@
             if (!props.hostname) {
                 props.hostname = page.hostname;
             }
-            if (ev.name === 'page_view' && !props.referrer) {
-                props.referrer = page.referrer;
+            if (ev.name === 'page_view') {
+                props.referrer = props.referrer ? sanitizeUrl(props.referrer) : page.referrer;
             }
             if (ev.name === 'page_view' && hasKeys(perf)) {
                 props.performance = perf;
@@ -789,8 +961,12 @@
         if (!state.queue.length) {
             return;
         }
-        if (!state.consent.analytics && !force) {
+        if (!state.consent.analytics && !state.sendWhenDenied && !force) {
             state.queue = [];
+            return;
+        }
+        if (state.idSource === 'matomo' && !ensureMatomoId()) {
+            armMatomoWait();
             return;
         }
         while (state.queue.length) {
@@ -800,7 +976,7 @@
     }
 
     function enqueue(event) {
-        if (!state.ready || isOptedOut() || !state.consent.analytics) {
+        if (!state.ready || isOptedOut() || (!state.consent.analytics && !state.sendWhenDenied)) {
             log('event dropped (not ready / opt-out / no consent)', event && event.name);
             return;
         }
@@ -1014,7 +1190,7 @@
         if (consent.marketing === true || consent.marketing === false || consent.marketing === null) {
             state.consent.marketing = consent.marketing;
         }
-        if (!state.consent.analytics) {
+        if (!state.consent.analytics && !state.sendWhenDenied) {
             state.queue = [];
         }
     }
@@ -1060,7 +1236,7 @@
             return api;
         }
         if (isOptedOut()) {
-            log('opt-out actif, collecte ignorée');
+            log('opt-out active, collection skipped');
             state.ready = false;
             return api;
         }
@@ -1085,8 +1261,21 @@
             identify(options.userId, options.traits || {});
         }
 
-        state.anonymousId = getOrCreateAnonymousId();
-        state.deviceId = state.anonymousId;
+        // sendWhenDenied: also send without analytics consent (actual consent state in the payload,
+        // click IDs and userId still require consent)
+        state.sendWhenDenied = options.sendWhenDenied === true;
+        state.idSource = options.idSource === 'matomo' ? 'matomo' : 'cookie';
+        state.matomoSiteId = options.matomoSiteId ? String(options.matomoSiteId) : '';
+        if (state.idSource === 'matomo') {
+            state.anonymousId = '';
+            state.deviceId = '';
+            state.idReady = false;
+            ensureMatomoId();
+        } else {
+            state.anonymousId = getOrCreateAnonymousId();
+            state.deviceId = state.anonymousId;
+            state.idReady = true;
+        }
         cacheStaticContext();
         state.ready = true;
         bindLifecycle();
@@ -1094,7 +1283,10 @@
         if (state.autoPageView) {
             trackPageView();
         }
-        log('init', state.projectId, state.anonymousId);
+        if (state.idSource === 'matomo' && !state.idReady) {
+            armMatomoWait();
+        }
+        log('init', state.projectId, state.anonymousId || '(waiting for Matomo)');
         return api;
     }
 
